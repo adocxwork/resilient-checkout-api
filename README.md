@@ -1,52 +1,59 @@
 # Resilient Checkout API
 
-**A checkout API that keeps orders and inventory consistent when customers retry, compete for the last item, or lose a payment response.**
-
-The easiest way to see it work is to simulate a charge whose response never reaches checkout. The order starts as `PAYMENT_PENDING`, then the recovery worker finds the recorded charge and marks it `PAID` with the original payment reference. Payments are simulated, so the demo needs no payment account or API keys.
+A Java checkout API that protects inventory under concurrent orders and recovers when a simulated payment succeeds but its response is lost. Run the demo locally with Docker Compose and no payment account or API keys.
 
 **Java 21 · Spring Boot · PostgreSQL · Flyway · Spring Security · Resilience4j**
 
-The test suite verifies concurrent checkout, stock restoration, and payment recovery against PostgreSQL.
+[Quick start](#quick-start) · [Manual tests](#manual-tests) · [Automated tests](#automated-tests) · [Technical documentation](PROJECT_DOCUMENTATION.md)
 
-[Quick start](#quick-start) · [Manual tests](#manual-tests) · [Automated tests](#automated-tests) · [Architecture](#architecture) · [API](#api-at-a-glance) · [Teardown and data management](#teardown-and-data-management)
+## What it handles
+
+| Scenario | Result |
+| --- | --- |
+| A customer retries checkout | The same key and request return the existing order. Reusing the key with different purchase details returns a conflict. |
+| Two buyers compete for the last unit | A PostgreSQL product row lock serializes the stock check and reservation. |
+| A payment is declined | Checkout records the decline and restores stock in one transaction. |
+| A payment succeeds but the response is lost | The order stays pending. A recovery worker settles it with the original payment reference once it reads the durable ledger. |
+
+## Architecture
+
+One Spring Boot application runs the REST API, payment simulator, and recovery worker. The simulator uses the same PostgreSQL database as checkout and commits its payment record in a separate transaction.
+
+```mermaid
+flowchart LR
+    Client --> API["Checkout API"]
+    subgraph App["Spring Boot application"]
+        API --> Orders["Order service"]
+        Worker["Recovery worker"] --> Orders
+        Orders --> Payments["Payment simulator"]
+    end
+    subgraph Data["PostgreSQL"]
+        Checkout[("Orders and inventory")]
+        Ledger[("Simulated payment ledger")]
+    end
+    Orders -->|Reserve and finalize| Checkout
+    Worker -->|Find and claim due orders| Checkout
+    Payments -->|Record or look up payment| Ledger
+```
+
+Checkout commits the reservation before submitting payment. The order ID deduplicates simulator submissions, and a separate transaction locks the order before applying the outcome. Submission and lookup have independent circuit breakers. [Read the transaction, API, and migration details](PROJECT_DOCUMENTATION.md).
 
 ## Quick start
 
-### 1. Clone and start the environment
-
-Start Docker with the Compose plugin, then run these commands in a terminal. Compose builds the API, starts PostgreSQL, runs database migrations, and seeds a demo laptop and keyboard. Install Java 21 if you want to run the test suite locally or start the API directly. The Maven wrapper supplies Maven.
+With Docker running and the Compose plugin available, clone the repository and start the API and PostgreSQL. The demo profile seeds a laptop and keyboard on a fresh database.
 
 ```bash
 git clone https://github.com/adocxwork/resilient-checkout-api.git
 cd resilient-checkout-api
 docker compose up --build --wait
-```
-
-### 2. Check that the API is ready
-
-```bash
 curl -fsS http://127.0.0.1:8080/actuator/health/readiness
 ```
 
-**Expected** `{"status":"UP"}`. If startup fails, check `docker compose ps` and `docker compose logs api postgres`.
-
-<details>
-<summary>Run the API directly with Java 21</summary>
-
-Start only PostgreSQL, then start the API with the demo profile. Use this option when port 8080 is free.
-
-```bash
-docker compose up -d --wait postgres
-./mvnw spring-boot:run -Dspring-boot.run.profiles=demo
-```
-
-You can also run `java -jar target/checkout-api.jar --spring.profiles.active=demo` after Maven `verify`. Use `mvnw.cmd` on Windows and install `unzip` for the Maven wrapper on Unix.
-
-</details>
+Expect `{"status":"UP"}`. If startup fails, run `docker compose logs api postgres`. For local Java startup or custom database settings, see [Running and configuring the service](PROJECT_DOCUMENTATION.md#running-and-configuring-the-service).
 
 ## Manual tests
 
-Open a second terminal and run the blocks below in order in the same shell. They use `curl` and Bash-compatible syntax. The supplied credentials are for the local demo.
+Run the blocks in order in one Bash or Zsh terminal. The setup uses the local demo account and creates a fresh set of request keys on each run.
 
 ```bash
 BASE=http://127.0.0.1:8080
@@ -54,148 +61,87 @@ AUTH=alice:alice-local-demo
 PRODUCT_ID=1
 RUN_ID="demo-$(date +%s)-$$"
 
-curl -fsS -w '\n' -u "$AUTH" "$BASE/api/products"
+catalog() {
+  curl -fsS -w '\n' -u "$AUTH" "$BASE/api/products"
+}
+
+checkout() {
+  curl -sS -i -w '\n' -u "$AUTH" -H 'Content-Type: application/json' \
+    -H "Idempotency-Key: $RUN_ID-$1" --data "$2" "$BASE/api/orders"
+}
+
+catalog
 ```
 
-On a fresh database, product `1` is the demo laptop and starts with **50 units**. If you’re reusing an older database, find the ID for `DEMO-LAPTOP` in the catalog response and update `PRODUCT_ID`.
+On a fresh database, `DEMO-LAPTOP` is product `1` and has 50 units. If you reused a database, set `PRODUCT_ID` to the laptop’s ID from the catalog. Run the walkthrough with at least two units available.
 
-### A. Place an order
+### 1. Create an order
 
 ```bash
 BODY="{\"productId\":$PRODUCT_ID,\"quantity\":1}"
-
-curl -i -u "$AUTH" -H 'Content-Type: application/json' \
-  -H "Idempotency-Key: $RUN_ID-checkout" \
-  --data "$BODY" "$BASE/api/orders"
+checkout order "$BODY"
+catalog
 ```
 
-**Expected** `201 Created`, a `Location` header, and a response with `status: PAID`. The catalog shows one fewer unit.
+Expect `201 Created` with a `Location` header, `PAID` status, and one fewer laptop in stock.
 
-### B. Replay the same request
-
-Send the same body and key as Test A.
+### 2. Replay the order and check for a key conflict
 
 ```bash
-curl -i -u "$AUTH" -H 'Content-Type: application/json' \
-  -H "Idempotency-Key: $RUN_ID-checkout" \
-  --data "$BODY" "$BASE/api/orders"
+checkout order "$BODY"
+checkout order "{\"productId\":$PRODUCT_ID,\"quantity\":2}"
+catalog
 ```
 
-**Expected** `200 OK` with the original order ID and payment reference. There is no second stock deduction. If you change the quantity and keep that same key, expect `409 Conflict`.
+Expect `200 OK` with the same order ID and payment reference for the replay. The changed quantity returns `409 Conflict`. Stock stays at the level shown in step 1.
 
-### C. Request more stock than is available
+### 3. Request more stock than is available
 
 ```bash
-curl -i -u "$AUTH" -H 'Content-Type: application/json' \
-  -H "Idempotency-Key: $RUN_ID-stock" \
-  --data "{\"productId\":$PRODUCT_ID,\"quantity\":100}" "$BASE/api/orders"
+checkout stock "{\"productId\":$PRODUCT_ID,\"quantity\":100}"
 ```
 
-**Expected** `409 Conflict` with an insufficient-stock message. The concurrent last-unit purchase is covered by the automated suite.
+Expect `409 Conflict` with an insufficient-stock message for the seeded inventory.
 
-### D. Simulate a payment decline
+### 4. Simulate a decline
 
 ```bash
-curl -fsS -w '\n' -u "$AUTH" "$BASE/api/products"
-
-curl -i -w '\n' -u "$AUTH" -H 'Content-Type: application/json' \
-  -H "Idempotency-Key: $RUN_ID-decline" \
-  --data "{\"productId\":$PRODUCT_ID,\"quantity\":1,\"paymentScenario\":\"DECLINE\"}" \
-  "$BASE/api/orders"
-
-curl -fsS -w '\n' -u "$AUTH" "$BASE/api/products"
+catalog
+checkout decline "{\"productId\":$PRODUCT_ID,\"quantity\":1,\"paymentScenario\":\"DECLINE\"}"
+catalog
 ```
 
-**Expected** `201 Created` with `status: FAILED`. The laptop’s available quantity is the same in both catalog responses because the confirmed decline releases the reservation.
+Expect `201 Created` with `FAILED` status. The two catalog responses show the same stock because the confirmed decline releases the reservation.
 
-### E. Recover a lost payment response
+### 5. Recover a lost payment response
 
 ```bash
-curl -i -u "$AUTH" -H 'Content-Type: application/json' \
-  -H "Idempotency-Key: $RUN_ID-timeout" \
-  --data "{\"productId\":$PRODUCT_ID,\"quantity\":1,\"paymentScenario\":\"TIMEOUT_AFTER_CHARGE\"}" \
-  "$BASE/api/orders"
+checkout timeout "{\"productId\":$PRODUCT_ID,\"quantity\":1,\"paymentScenario\":\"TIMEOUT_AFTER_CHARGE\"}"
 ```
 
-**Expected** `201 Created` with `status: PAYMENT_PENDING`. Copy the order ID from the response. Replace `123` below with that ID, then run this after about five to eight seconds.
+Expect `201 Created` with `PAYMENT_PENDING` status. Copy the response’s order ID, replace `123` below, and run the request after about five to eight seconds.
 
 ```bash
 ORDER_ID=123
-curl -fsS -u "$AUTH" "$BASE/api/orders/$ORDER_ID"
+curl -fsS -w '\n' -u "$AUTH" "$BASE/api/orders/$ORDER_ID"
 ```
 
-**Expected** `status: PAID` with a payment reference. If it’s still pending, try the same status request again after a few seconds. The worker reads the existing payment from the simulator’s ledger and settles the order without charging again.
+Expect `PAID` with a payment reference. If it’s still pending, repeat the status request after a few seconds.
 
 ## Automated tests
 
-Install Java 21 and start Docker. The Maven wrapper uses `unzip` on Unix. On Windows, use `.\mvnw.cmd -B -ntp verify` in place of the wrapper command below. Run these commands from the repository root. The API container can stay running because the integration tests use a separate database schema.
+With Java 21 and Docker available, run the Maven wrapper. It uses `unzip` on Unix. On Windows, use `mvnw.cmd`.
 
 ```bash
 docker compose up -d --wait postgres
 ./mvnw -B -ntp verify
 ```
 
-**Expected** `14 tests, 0 failures` and `BUILD SUCCESS`.
-
-| What is tested | What the tests check |
-| --- | --- |
-| HTTP and customer isolation | Successful checkout and replay, request validation, key conflicts, and protection of another customer’s order. |
-| Concurrent checkout | Same-key requests for the last unit share one order. Different keys cannot oversell that unit. |
-| Payment outcomes and recovery | Declines restore stock once, a lost response preserves the original reference, and a reservation can recover when submission never started. |
-| Concurrent payment processing | Duplicate submissions share one provider ledger entry. Concurrent finalization cannot restore stock twice. |
-| Resilience and migration | Transient failures retry, ambiguous results go to recovery, the submission breaker leaves lookup available, and Flyway preserves legacy orders. |
-
-The suite includes **11 PostgreSQL integration tests** and **3 unit tests**. The integration tests create and remove a disposable schema. To use another PostgreSQL instance, set `CHECKOUT_TEST_DB_URL`, `CHECKOUT_TEST_DB_USER`, and `CHECKOUT_TEST_DB_PASSWORD` for a user with schema creation privileges. [Integration tests](src/test/java/com/example/order/OrderProcessIntegrationTest.java) · [Unit tests](src/test/java/com/example/order/integration/PaymentIntegrationServiceTest.java) · [CI workflow](.github/workflows/ci.yml)
-
-## Architecture
-
-One Spring Boot application runs the API and recovery worker. PostgreSQL stores inventory, orders, and a separately committed payment simulator ledger.
-
-```mermaid
-sequenceDiagram
-    participant C as Client
-    participant A as Checkout API
-    participant D as PostgreSQL orders and inventory
-    participant P as Payment simulator ledger
-    participant W as Recovery worker
-
-    C->>A: POST checkout with Idempotency-Key
-    A->>D: Lock request key and product row
-    A->>D: Reserve stock and commit pending order
-    A->>P: Submit payment using the order ID
-    alt Confirmed outcome
-        P-->>A: Success or decline
-        A->>D: Lock order and finalize in a new transaction
-        A-->>C: 201 with PAID or FAILED
-    else Payment outcome uncertain
-        A-->>C: 201 with PAYMENT_PENDING
-        W->>D: Claim due order with a lease
-        W->>P: Look up payment and submit only if absent
-        W->>D: Finalize the order
-        C->>A: GET order status
-    end
-```
-
-- **Same request, same order.** A customer-scoped idempotency key is checked before stock is reserved. A database uniqueness constraint backs it up.
-- **One buyer for the last unit.** The product row lock keeps the stock check and reservation in one transaction.
-- **A timeout keeps the reservation open.** Payment submission runs after the reservation commits. A separate, locked finalization transaction settles the order or restores stock after a confirmed decline. Independent Resilience4j circuit breakers protect submission and status lookup.
-
-The simulator and checkout share one database, and initial payment submission runs synchronously. The [architecture notes](docs/architecture.md) cover transaction boundaries, recovery, and upgrading an older local database.
-
-## API at a glance
-
-| Method | Route | Purpose |
-| --- | --- | --- |
-| GET | `/actuator/health/readiness` | Check that the app and database are ready. |
-| GET | `/api/products?page=0` | List available products, 25 per page. |
-| POST | `/api/orders` | Create an order or replay an existing one. |
-| GET | `/api/orders/{id}` | Read the authenticated customer’s order. |
-
-The order and catalog routes use Basic auth. A checkout takes a positive `productId`, an integer `quantity` from 1 to 100, and an `Idempotency-Key` of 1–128 letters, digits, periods, underscores, or hyphens. Currency is USD. The optional `paymentScenario` defaults to `SUCCESS`, with `DECLINE` and `TIMEOUT_AFTER_CHARGE` available in the demo profile.
+The suite has **11 PostgreSQL integration tests and 3 unit tests** covering concurrent retries, last-unit contention, decline compensation, payment recovery, customer isolation, and migration. The integration tests use a disposable schema. [GitHub Actions workflow](.github/workflows/ci.yml)
 
 ## Teardown and data management
 
-**Stop and keep your demo data**
+**Stop and keep the demo database**
 
 ```bash
 docker compose down
@@ -203,11 +149,11 @@ docker compose down
 
 **Discard demo data and generated build files**
 
-From the repository root:
+Run these commands from the repository root.
 
 ```bash
 docker compose down --volumes
 rm -rf -- target/
 ```
 
-This deletes local orders, payments, and stock changes. Both Docker images stay cached for the next demo.
+The reset deletes local orders, payments, and stock changes. Both Docker images remain available for the next demo.
