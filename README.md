@@ -115,15 +115,18 @@ Expect `201 Created` with `FAILED` status. The two catalog responses show the sa
 
 ### 5. Recover a lost payment response
 
+Run this block to create a pending order. It saves the order URL from the response automatically.
+
 ```bash
-checkout timeout "{\"productId\":$PRODUCT_ID,\"quantity\":1,\"paymentScenario\":\"TIMEOUT_AFTER_CHARGE\"}"
+RESPONSE=$(checkout timeout "{\"productId\":$PRODUCT_ID,\"quantity\":1,\"paymentScenario\":\"TIMEOUT_AFTER_CHARGE\"}")
+printf '%s\n' "$RESPONSE"
+ORDER_PATH=$(printf '%s\n' "$RESPONSE" | awk 'tolower($1) == "location:" { sub(/\r$/, "", $2); print $2; exit }')
 ```
 
-Expect `201 Created` with `PAYMENT_PENDING` status. Copy the response’s order ID, replace `123` below, and run the request after about five to eight seconds.
+Expect `201 Created` with `PAYMENT_PENDING` status. Wait about five to eight seconds, then run this block in the same terminal.
 
 ```bash
-ORDER_ID=123
-curl -fsS -w '\n' -u "$AUTH" "$BASE/api/orders/$ORDER_ID"
+curl -fsS -w '\n' -u "$AUTH" "$BASE${ORDER_PATH:?Checkout returned no order URL}"
 ```
 
 Expect `PAID` with a payment reference. If it’s still pending, repeat the status request after a few seconds.
